@@ -1,3 +1,9 @@
 // Declares the Windows resources compiled into the RalvioliViewer executable.
 1 ICON "RalvioliViewer.ico"
+#ifdef RALVIOLI_XP
+1 24 "RalvioliXP.manifest"
+#else
 1 24 "RalvioliApp.manifest"
+#endif
+
+#include "SuiteTheme.rcinc"

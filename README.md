@@ -10,6 +10,8 @@ Three native x64 Windows tools for HP-GL plot files.
 
 Download **Ralvioli Suite Setup.exe** from the [latest GitHub release](https://github.com/Ralvi07/ralvioli-suite/releases/latest). The Windows x64 installer includes Merger, Viewer, and Plotter.
 
+For Windows XP x64 SP2, download **Ralvioli Suite XP x64 Setup.exe** from the same release.
+
 ## Build the installer from source
 
 1. Clone this repository or extract the source ZIP from GitHub.
@@ -18,6 +20,8 @@ Download **Ralvioli Suite Setup.exe** from the [latest GitHub release](https://g
 4. Open Command Prompt in the source folder and run `BUILD_SUITE.bat`. The script builds all three apps and packages them as `build\Ralvioli Suite Setup.exe`.
 
 Set `MSYS2_UCRT64_BIN` or `ISCC` first if your tools are in custom locations.
+
+To build the XP x64 installer, use an x86_64 MinGW-w64 MSVCRT toolchain and Inno Setup 5.6.1 Unicode. Run `./BUILD_XP_X64.ps1 -ToolchainBin <toolchain-bin>` in PowerShell, then run `ISCC.exe /DXpSetup RalvioliSuite_installer.iss` with that Inno Setup compiler. The output is `build\Ralvioli Suite XP x64 Setup.exe`.
 
 ## Preview navigation
 

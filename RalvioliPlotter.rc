@@ -3,7 +3,11 @@
 #include "PlotterResource.h"
 
 1 ICON "RalvioliPlotter.ico"
+#ifdef RALVIOLI_XP
+1 24 "RalvioliXP.manifest"
+#else
 1 24 "RalvioliApp.manifest"
+#endif
 
 IDD_CALIBRATION DIALOGEX 0, 0, 327, 134
 STYLE DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
@@ -61,6 +65,8 @@ BEGIN
     AUTORADIOBUTTON "0 degrees", IDC_ROTATE_0, 159, 64, 73, 12, WS_GROUP
     AUTORADIOBUTTON "90 degrees (auto)", IDC_ROTATE_AUTO, 159, 79, 93, 12
     AUTORADIOBUTTON "180 degrees", IDC_ROTATE_180, 159, 94, 79, 12
+    LTEXT "Theme", -1, 151, 121, 23, 12
+    COMBOBOX IDC_APP_THEME, 176, 118, 80, 68, CBS_DROPDOWNLIST | WS_TABSTOP
     GROUPBOX "Print heads and offsets (mm)", -1, 8, 141, 248, 47
     AUTOCHECKBOX "Head 1", IDC_HEAD_1, 16, 154, 50, 11, WS_TABSTOP
     AUTOCHECKBOX "Head 2", IDC_HEAD_2, 76, 154, 50, 11, WS_TABSTOP

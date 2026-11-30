@@ -78,7 +78,7 @@ int main(int argc, char** argv) {
     std::cout << "XP job record and all 8 raster bands match byte for byte.\n";
 
     const std::atomic_bool keepGoing{false};
-    const auto longJob = [&](double lengthMm, double from = 0, double to = 100) {
+    const auto longJob = [&](double lengthMm, double from = 0, double to = 100, vega::HeadLayout heads = {}) {
         rm::Piece piece;
         rm::Op move(rm::K::Pts);
         move.verb = "PU";
@@ -92,9 +92,18 @@ int main(int argc, char** argv) {
         const auto bounds = rm::boxOf(piece.ops);
         assert(bounds);
         std::optional<vega::FeedRange> range;
-        if (from > 0 || to < 100) range = vega::feedRange(*bounds, 1, from, to);
-        return vega::rasterize(piece, stream, plan, {}, 1895, 55, 10, 0.4, "length check", keepGoing, false, range);
+        if (from > 0 || to < 100) range = vega::feedRange(*bounds, 1, from, to, heads.bandRows());
+        return vega::rasterize(piece, stream, plan, {}, 1895, 55, 10, 0.4, "length check", keepGoing, false, range, 0, heads);
     };
+    const unsigned singleHeadBands = longJob(250).bandCount;
+    for (unsigned count = 1; count <= vega::headSlots; ++count) {
+        vega::HeadLayout heads;
+        heads.mask = (1u << count) - 1;
+        const auto job = longJob(250, 0, 100, heads);
+        assert(job.bandCount == (singleHeadBands + count - 1) / count);
+        assert(be32(job.record, 46) == job.bandCount);
+    }
+    std::cout << "VEGA band counts verified for one through four heads.\n";
     const auto middle = longJob(100, 25, 75);
     assert(middle.bandCount == 4);
     assert(!middle.encodeBand(0).empty() && !middle.encodeBand(3).empty());

@@ -18,6 +18,7 @@
 
 #include "RalvioliCore.hpp"
 #include "PreviewNavigation.hpp"
+#include "SuiteTheme.hpp"
 #include "DroppedFiles.hpp"
 
 namespace {
@@ -36,7 +37,8 @@ enum {
     ID_STATUS,
     ID_CANCEL,
     ID_UNITS_OUT,
-    ID_OPEN_PLOTTER
+    ID_OPEN_PLOTTER,
+    ID_CONFIGURATION
 };
 
 const COLORREF kColors[] = {RGB(0x15, 0x65, 0xc0), RGB(0xc6, 0x28, 0x28), RGB(0x2e, 0x7d, 0x32),
@@ -192,7 +194,7 @@ void savePaperWidth() {
     if (!paperUnits()) return;
     wchar_t width[64]{};
     const int chars = GetWindowTextW(S.edit, width, ARRAYSIZE(width));
-    RegSetKeyValueW(HKEY_CURRENT_USER, kMergerSettings, L"PaperWidthCm", REG_SZ,
+    winCompat::writeRegistry(kMergerSettings, L"PaperWidthCm", REG_SZ,
                     width, (chars + 1) * sizeof(wchar_t));
 }
 
@@ -541,7 +543,7 @@ void drawScene(HDC dc, int w, int h) {
         if (!S.message.empty()) {
             SelectObject(dc, S.font);
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, RGB(0x66, 0x66, 0x66));
+            SetTextColor(dc, suiteTheme::dark ? suiteTheme::muted : RGB(0x66, 0x66, 0x66));
             RECT r{dp(20), h / 3, w - dp(20), h};
             std::wstring text = wide(S.message);
             DrawTextW(dc, text.c_str(), -1, &r, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
@@ -558,7 +560,7 @@ void drawScene(HDC dc, int w, int h) {
         int yt = Y(*pw);
         int yb = Y(0.0);
         RECT band{-1, yt, w + 1, yb};
-        HBRUSH br = CreateSolidBrush(RGB(0xf3, 0xf3, 0xf3));
+        HBRUSH br = CreateSolidBrush(suiteTheme::dark ? suiteTheme::surface : RGB(0xf3, 0xf3, 0xf3));
         FillRect(dc, &band, br);
         DeleteObject(br);
         HPEN dash = CreatePen(PS_DASH, 1, RGB(0x88, 0x88, 0x88));
@@ -578,7 +580,7 @@ void drawScene(HDC dc, int w, int h) {
     SetTextAlign(dc, TA_BASELINE | TA_LEFT);
 
     for (size_t n = 0; n < S.shapes.size(); ++n) {
-        COLORREF color = kColors[n % kColorCount];
+        COLORREF color = (suiteTheme::dark ? suiteTheme::layerColors : kColors)[n % kColorCount];
         bool held = static_cast<int>(n) == S.holding;
         double ox = held ? S.holdOffX : 0.0;
         double oy = held ? S.holdOffY : 0.0;
@@ -657,7 +659,7 @@ LRESULT CALLBACK PreviewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 HDC mem = CreateCompatibleDC(dc);
                 HBITMAP bmp = CreateCompatibleBitmap(dc, w, h);
                 HGDIOBJ old = SelectObject(mem, bmp);
-                FillRect(mem, &rc, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+                FillRect(mem, &rc, suiteTheme::dark ? suiteTheme::brush(mem, suiteTheme::background) : GetSysColorBrush(COLOR_WINDOW));
                 drawScene(mem, w, h);
                 if (previewZoomed()) preview::drawArrows(mem, w, h, dp);
                 BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
@@ -887,7 +889,7 @@ void openAtPlotter() {
 
     // Each Plotter queue owns a different backing file, even though the display names match.
     const std::wstring exportDir = std::wstring(temp) + L"RalvioliMerger-" +
-        std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+        std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(winCompat::ticks());
     const std::wstring out = exportDir + L"\\Ralvioli Merger Export.plt";
     if (!CreateDirectoryW(exportDir.c_str(), nullptr)) {
         message(L"Could not create a folder for the merged file.", L"Open at Ralvioli Plotter", MB_ICONERROR);
@@ -1000,7 +1002,7 @@ void addLabel(HWND parent, const wchar_t* text, int gapAfter) {
 }
 
 HWND addCombo(HWND parent, int id, int gapAfter, bool glue) {
-    HWND h = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
+    HWND h = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS,
                              0, 0, 10, 10, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), S.inst,
                              nullptr);
     SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(S.font), TRUE);
@@ -1009,6 +1011,8 @@ HWND addCombo(HWND parent, int id, int gapAfter, bool glue) {
         SendMessageW(h, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kUnitText[k]));
         widest = std::max(widest, textWidth(kUnitText[k], S.font));
     }
+    SendMessageW(h, CB_SETITEMHEIGHT, 0, dp(20));
+    SendMessageW(h, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), dp(20));
     SendMessageW(h, CB_SETCURSEL, 0, 0);
     addSlot(h, widest + dp(44), dp(26), gapAfter, glue, dp(140));
     return h;
@@ -1095,7 +1099,7 @@ void toggleHeader(int index) {
 
 void drawChip(HDC dc, const RECT& chip, const wchar_t* text, bool sel, bool arrow, COLORREF textColor) {
     HPEN pen = CreatePen(PS_SOLID, 1, sel ? RGB(0xff, 0xff, 0xff) : RGB(0x80, 0x80, 0x80));
-    HBRUSH fill = CreateSolidBrush(RGB(0xff, 0xff, 0xff));
+    HBRUSH fill = CreateSolidBrush(suiteTheme::dark ? suiteTheme::control : RGB(255, 255, 255));
     HGDIOBJ oldPen = SelectObject(dc, pen);
     HGDIOBJ oldBrush = SelectObject(dc, fill);
     RoundRect(dc, chip.left, chip.top, chip.right, chip.bottom, dp(6), dp(6));
@@ -1103,7 +1107,7 @@ void drawChip(HDC dc, const RECT& chip, const wchar_t* text, bool sel, bool arro
     SelectObject(dc, oldPen);
     DeleteObject(fill);
     DeleteObject(pen);
-    SetTextColor(dc, textColor);
+    SetTextColor(dc, suiteTheme::dark ? (textColor == RGB(0xc6, 0x28, 0x28) ? suiteTheme::error : suiteTheme::text) : textColor);
     RECT label = chip;
     label.left += dp(8);
     label.right -= arrow ? dp(20) : dp(6);
@@ -1112,7 +1116,7 @@ void drawChip(HDC dc, const RECT& chip, const wchar_t* text, bool sel, bool arro
         int cy = (chip.top + chip.bottom) / 2;
         POINT tri[3] = {{chip.right - dp(16), cy - dp(2)}, {chip.right - dp(8), cy - dp(2)},
                         {chip.right - dp(12), cy + dp(3)}};
-        HGDIOBJ blackBrush = SelectObject(dc, GetStockObject(BLACK_BRUSH));
+        HGDIOBJ blackBrush = SelectObject(dc, suiteTheme::dark ? suiteTheme::brush(dc, suiteTheme::text) : GetStockObject(BLACK_BRUSH));
         HGDIOBJ nullPen = SelectObject(dc, GetStockObject(NULL_PEN));
         Polygon(dc, tri, 3);
         SelectObject(dc, nullPen);
@@ -1163,8 +1167,8 @@ void createControls(HWND hwnd) {
     SendMessageW(S.edit, WM_SETFONT, reinterpret_cast<WPARAM>(S.font), TRUE);
     wchar_t savedWidth[64]{};
     DWORD savedWidthBytes = sizeof(savedWidth);
-    if (RegGetValueW(HKEY_CURRENT_USER, kMergerSettings, L"PaperWidthCm", RRF_RT_REG_SZ,
-                     nullptr, savedWidth, &savedWidthBytes) == ERROR_SUCCESS) {
+    if (winCompat::readRegistry(kMergerSettings, L"PaperWidthCm", REG_SZ,
+                     savedWidth, &savedWidthBytes) == ERROR_SUCCESS) {
         SetWindowTextW(S.edit, savedWidth);
     }
     addSlot(S.edit, dp(70), dp(28), dp(22), false, 0);
@@ -1176,7 +1180,9 @@ void createControls(HWND hwnd) {
     addLabel(hwnd, L"Save as", dp(4));
     S.cbOut = addCombo(hwnd, ID_UNITS_OUT, dp(8), true);
     addButton(hwnd, ID_SAVE, L"Save merged file...", 30, dp(8), true);
-    addButton(hwnd, ID_OPEN_PLOTTER, L"Open at Ralvioli Plotter", 28, 0, false);
+    addButton(hwnd, ID_OPEN_PLOTTER, L"Open at Ralvioli Plotter", 28, dp(8), false);
+
+    addButton(hwnd, ID_CONFIGURATION, L"Configuration", 28, 0, false);
 
     int largest = 0;
     groupExtents(largest);
@@ -1254,9 +1260,28 @@ void unitsOutChanged() {
 
 LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+        case WM_SETTINGCHANGE:
+            if (suiteTheme::mode == suiteTheme::Mode::System) suiteTheme::refresh(hwnd);
+            return 0;
+        case WM_ERASEBKGND:
+            if (suiteTheme::dark) {
+                auto dc = reinterpret_cast<HDC>(wParam);
+                RECT area;
+                GetClientRect(hwnd, &area);
+                FillRect(dc, &area, suiteTheme::brush(dc, suiteTheme::background));
+                return 1;
+            }
+            break;
+        case WM_CTLCOLORLISTBOX:
+        case WM_CTLCOLOREDIT:
+            if (suiteTheme::dark)
+                return suiteTheme::colors(reinterpret_cast<HDC>(wParam), suiteTheme::surface);
+            break;
         case WM_CREATE:
             S.hwnd = hwnd;
             createControls(hwnd);
+            EnumChildWindows(hwnd, suiteTheme::installButton, 0);
+            suiteTheme::titleBar(hwnd);
             DragAcceptFiles(hwnd, TRUE);
             DragAcceptFiles(S.list, TRUE);
             DragAcceptFiles(S.preview, TRUE);
@@ -1290,17 +1315,21 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         case WM_DRAWITEM: {
             DRAWITEMSTRUCT* di = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
+            if (suiteTheme::drawCombo(*di)) return TRUE;
             if (di->CtlID == ID_LIST) {
                 if (di->itemID == static_cast<UINT>(-1)) {
                     return TRUE;
                 }
                 bool sel = (di->itemState & ODS_SELECTED) != 0;
-                FillRect(di->hDC, &di->rcItem, GetSysColorBrush(sel ? COLOR_HIGHLIGHT : COLOR_WINDOW));
+                FillRect(di->hDC, &di->rcItem, suiteTheme::dark ?
+                    suiteTheme::brush(di->hDC, sel ? suiteTheme::selection : suiteTheme::surface) :
+                    GetSysColorBrush(sel ? COLOR_HIGHLIGHT : COLOR_WINDOW));
                 int len = static_cast<int>(SendMessageW(di->hwndItem, LB_GETTEXTLEN, di->itemID, 0));
                 std::vector<wchar_t> text(static_cast<size_t>(std::max(len, 0)) + 1, 0);
                 SendMessageW(di->hwndItem, LB_GETTEXT, di->itemID, reinterpret_cast<LPARAM>(text.data()));
                 SetBkMode(di->hDC, TRANSPARENT);
-                SetTextColor(di->hDC, sel ? GetSysColor(COLOR_HIGHLIGHTTEXT) : kColors[di->itemID % kColorCount]);
+                SetTextColor(di->hDC, sel ? (suiteTheme::dark ? suiteTheme::text : GetSysColor(COLOR_HIGHLIGHTTEXT)) :
+                    (suiteTheme::dark ? suiteTheme::layerColors : kColors)[di->itemID % kColorCount]);
                 HGDIOBJ old = SelectObject(di->hDC, S.font);
                 RECT r = di->rcItem;
                 r.left += dp(6);
@@ -1333,6 +1362,9 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
         }
         case WM_CTLCOLORSTATIC:
+            if (suiteTheme::dark)
+                return suiteTheme::colors(reinterpret_cast<HDC>(wParam), suiteTheme::background,
+                    reinterpret_cast<HWND>(lParam) == S.status ? suiteTheme::error : suiteTheme::text);
             if (reinterpret_cast<HWND>(lParam) == S.status) {
                 HDC dc = reinterpret_cast<HDC>(wParam);
                 SetTextColor(dc, RGB(0xc6, 0x28, 0x28));
@@ -1342,6 +1374,10 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
         case WM_COMMAND:
             switch (LOWORD(wParam)) {
+                case ID_CONFIGURATION:
+                    DialogBoxParamW(S.inst, MAKEINTRESOURCEW(IDD_SUITE_CONFIGURATION), hwnd,
+                                    suiteTheme::configuration, 0);
+                    break;
                 case ID_ADD:
                     addFiles(pickFiles());
                     break;
@@ -1403,6 +1439,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
     S.inst = inst;
+    suiteTheme::load(kMergerSettings);
     INITCOMMONCONTROLSEX icc;
     icc.dwSize = sizeof(icc);
     icc.dwICC = ICC_STANDARD_CLASSES;

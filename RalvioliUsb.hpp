@@ -4,6 +4,7 @@
 // Include after <windows.h>.
 
 #include <cstdio>
+#include "WindowsCompat.hpp"
 #include <string>
 
 struct Transport {
@@ -98,7 +99,8 @@ struct LibUsbKTransport : Transport {
     }
 
     bool open(std::string& err) override {
-        dll = LoadLibraryExW(L"libusbK.dll", nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        dll = winCompat::loadApplicationLibrary(L"libusbK.dll");
+        if (!dll) dll = winCompat::loadSystemLibrary(L"libusbK.dll");
         if (dll == nullptr) {
             err = "libusbK.dll was not found next to the program";
             return false;

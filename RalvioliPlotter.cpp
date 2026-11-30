@@ -69,6 +69,7 @@ const UINT kMsgPauseState = WM_APP + 9;
 const UINT kMsgReconnect = WM_APP + 10;
 const UINT kMsgSaved = WM_APP + 11;
 const UINT kMsgBandCursor = WM_APP + 12;
+const UINT kMsgVegaEta = WM_APP + 13;
 const UINT_PTR kUsbStatusTimer = 1;
 const UINT_PTR kPreviewPanTimer = 2;
 
@@ -113,6 +114,19 @@ struct Slot {
     int gapAfter;
 };
 
+enum class AppTheme { System, Dark, Light };
+constexpr const wchar_t* kThemeLabels[] = {L"System theme", L"Dark mode", L"Light mode"};
+constexpr const wchar_t* kThemeKeys[] = {L"System", L"Dark", L"Light"};
+
+bool usesDarkMode(AppTheme theme) {
+    if (theme != AppTheme::System) return theme == AppTheme::Dark;
+    DWORD light = 1;
+    DWORD size = sizeof(light);
+    return winCompat::readRegistry(
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"AppsUseLightTheme", REG_DWORD, &light, &size) == ERROR_SUCCESS && light == 0;
+}
+
 struct Settings {
     UINT vid = 0x135D;
     UINT pid = 0xF001;
@@ -128,6 +142,8 @@ struct Settings {
     vega::HeadLayout heads;
     int rotation = 0;
     bool bidi = false;
+    AppTheme theme = AppTheme::System;
+    bool darkMode = false;
     int timeoutMs = 2000;
     std::wstring backend;
     std::wstring ini;
@@ -150,7 +166,7 @@ constexpr unsigned kNoBand = UINT_MAX;
 struct BandCursor {
     int layer;
     unsigned first, count, natural, selected;
-    bool needsOrigin;
+    bool idleRecovery;
 };
 
 struct State {
@@ -180,6 +196,7 @@ struct State {
     bool resetPending = false;
     bool waitingForReconnect = false;
     bool vegaSession = false;
+    LPARAM vegaEtaSeconds = -1;
     bool savingPrint = false;
     HWND btnCleanHeads = nullptr;
     bool maintenanceRunning = false;
@@ -191,6 +208,7 @@ struct State {
     HBRUSH goodIndicator = nullptr;
     HBRUSH faultIndicator = nullptr;
     HANDLE connectionThread = nullptr;
+    HANDLE printerOwner = nullptr;
     std::unique_ptr<ThreadArg> pendingPrint;
     bool reconnectingAfterPrint = false;
     HANDLE disconnect = nullptr;
@@ -234,8 +252,59 @@ struct State {
 };
 
 State S;
+
+constexpr COLORREF kDarkBackground = RGB(24, 26, 30);
+constexpr COLORREF kDarkSurface = RGB(33, 36, 42);
+constexpr COLORREF kDarkControl = RGB(47, 51, 60);
+constexpr COLORREF kDarkText = RGB(236, 239, 244);
+constexpr COLORREF kDarkMuted = RGB(153, 163, 177);
+constexpr COLORREF kDarkBorder = RGB(97, 109, 127);
+constexpr COLORREF kDarkSelection = RGB(43, 76, 119);
+constexpr COLORREF kDarkError = RGB(255, 150, 150);
+constexpr COLORREF kDarkGreen = RGB(135, 223, 162);
+constexpr COLORREF kDarkLayerColors[] = {
+    RGB(136, 194, 255), RGB(255, 150, 150), RGB(135, 223, 162),
+    RGB(255, 183, 117), RGB(218, 166, 255), RGB(111, 220, 229)
+};
+static_assert(std::size(kDarkLayerColors) == kColorCount);
+
+COLORREF layerColor(size_t index) {
+    return (S.cfg.darkMode ? kDarkLayerColors : kColors)[index % kColorCount];
+}
+
+HBRUSH colorBrush(HDC dc, COLORREF color) {
+    SetDCBrushColor(dc, color);
+    return static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+}
+
+LRESULT darkControlColors(HDC dc, COLORREF background, COLORREF foreground = kDarkText) {
+    SetTextColor(dc, foreground);
+    SetBkColor(dc, background);
+    return reinterpret_cast<LRESULT>(colorBrush(dc, background));
+}
+
+void applyTitleBarTheme(HWND hwnd) {
+    using SetAttribute = HRESULT (WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    static const auto setAttribute = [] {
+        HMODULE dwm = winCompat::loadSystemLibrary(L"dwmapi.dll");
+        return dwm ? reinterpret_cast<SetAttribute>(GetProcAddress(dwm, "DwmSetWindowAttribute")) : nullptr;
+    }();
+    if (setAttribute) {
+        const BOOL dark = S.cfg.darkMode;
+        constexpr DWORD immersiveDarkMode = 20;
+        setAttribute(hwnd, immersiveDarkMode, &dark, sizeof(dark));
+    }
+}
+void updateAppTheme(HWND hwnd) {
+    S.cfg.darkMode = usesDarkMode(S.cfg.theme);
+    applyTitleBarTheme(hwnd);
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+}
+
 std::atomic<bool> g_stop(false);
 std::atomic<bool> g_resetOnDisconnect(false);
+std::atomic<bool> g_vegaConnected(false);
+std::atomic<bool> g_closing(false);
 std::atomic<bool> g_pause(false);
 std::atomic<unsigned> g_seekBand{kNoBand};
 std::atomic<bool> g_reconnect(false);
@@ -248,6 +317,103 @@ std::atomic<MaintenanceAction> g_maintenance{MaintenanceAction::None};
 
 int dp(int v) {
     return MulDiv(v, S.dpi, 96);
+}
+
+LRESULT CALLBACK themedButton(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (!S.cfg.darkMode) return DefSubclassProc(hwnd, msg, wp, lp);
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT paint;
+        HDC dc = BeginPaint(hwnd, &paint);
+        RECT bounds;
+        GetClientRect(hwnd, &bounds);
+        const auto type = GetWindowLongPtrW(hwnd, GWL_STYLE) & BS_TYPEMASK;
+        const bool checkbox = type == BS_AUTOCHECKBOX;
+        const bool radio = type == BS_AUTORADIOBUTTON;
+        const bool group = type == BS_GROUPBOX;
+        const bool enabled = IsWindowEnabled(hwnd);
+        const auto state = SendMessageW(hwnd, BM_GETSTATE, 0, 0);
+        const auto foreground = enabled ? kDarkText : kDarkMuted;
+        FillRect(dc, &bounds, colorBrush(dc, kDarkBackground));
+        SetTextColor(dc, foreground);
+        SetBkMode(dc, TRANSPARENT);
+        SelectObject(dc, reinterpret_cast<HFONT>(SendMessageW(hwnd, WM_GETFONT, 0, 0)));
+        wchar_t caption[128]{};
+        GetWindowTextW(hwnd, caption, std::size(caption));
+        RECT label = bounds;
+        UINT format = DT_SINGLELINE | DT_VCENTER | DT_CENTER;
+        if (checkbox || radio) {
+            const int size = dp(13);
+            const int top = (bounds.bottom - size) / 2;
+            const RECT mark{1, top, 1 + size, top + size};
+            const bool checked = SendMessageW(hwnd, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            SelectObject(dc, GetStockObject(DC_BRUSH));
+            SelectObject(dc, GetStockObject(DC_PEN));
+            SetDCBrushColor(dc, checked ? kDarkSelection : kDarkSurface);
+            SetDCPenColor(dc, kDarkBorder);
+            if (radio) Ellipse(dc, mark.left, mark.top, mark.right, mark.bottom);
+            else Rectangle(dc, mark.left, mark.top, mark.right, mark.bottom);
+            if (checked) {
+                RECT glyph = mark;
+                DrawTextW(dc, radio ? L"\u2022" : L"\u2713", -1, &glyph, format);
+            }
+            label.left = mark.right + dp(5);
+            format = DT_SINGLELINE | DT_VCENTER;
+        } else if (group) {
+            SIZE size{};
+            GetTextExtentPoint32W(dc, caption, lstrlenW(caption), &size);
+            RECT frame = bounds;
+            frame.top += size.cy / 2;
+            FrameRect(dc, &frame, colorBrush(dc, kDarkBorder));
+            label = {dp(6), 0, dp(12) + size.cx, size.cy};
+            FillRect(dc, &label, colorBrush(dc, kDarkBackground));
+        } else {
+            FillRect(dc, &bounds, colorBrush(dc, state & BST_PUSHED ? kDarkSelection : kDarkControl));
+            FrameRect(dc, &bounds, colorBrush(dc, kDarkBorder));
+        }
+        DrawTextW(dc, caption, -1, &label, format);
+        if (!group && GetFocus() == hwnd && !(SendMessageW(hwnd, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
+            InflateRect(&bounds, -dp(3), -dp(3));
+            DrawFocusRect(dc, &bounds);
+        }
+        EndPaint(hwnd, &paint);
+        return 0;
+    }
+    const auto result = DefSubclassProc(hwnd, msg, wp, lp);
+    switch (msg) {
+        case BM_SETSTATE: case BM_SETCHECK: case BM_SETSTYLE:
+        case WM_ENABLE: case WM_SETTEXT: case WM_SETFOCUS: case WM_KILLFOCUS:
+        case WM_UPDATEUISTATE:
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+    }
+    return result;
+}
+
+BOOL CALLBACK themeButtons(HWND child, LPARAM) {
+    wchar_t name[16]{};
+    GetClassNameW(child, name, std::size(name));
+    if (_wcsicmp(name, L"Button") == 0) SetWindowSubclass(child, themedButton, 1, 0);
+    return TRUE;
+}
+
+INT_PTR themeDialog(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_INITDIALOG) {
+        applyTitleBarTheme(hwnd);
+        EnumChildWindows(hwnd, themeButtons, 0);
+    } else if (msg == WM_SETTINGCHANGE && S.cfg.theme == AppTheme::System) {
+        updateAppTheme(hwnd);
+    }
+    if (!S.cfg.darkMode) return 0;
+    HDC dc = reinterpret_cast<HDC>(wp);
+    if (msg == WM_CTLCOLOREDIT) return darkControlColors(dc, kDarkSurface);
+    if (msg == WM_CTLCOLORSTATIC) {
+        wchar_t name[16]{};
+        GetClassNameW(reinterpret_cast<HWND>(lp), name, std::size(name));
+        return darkControlColors(dc, _wcsicmp(name, L"Edit") == 0 ? kDarkSurface : kDarkBackground);
+    }
+    if (msg == WM_CTLCOLORDLG) return darkControlColors(dc, kDarkBackground);
+    return 0;
 }
 
 std::wstring wide(const std::string& s) {
@@ -399,6 +565,16 @@ void loadSettings() {
     const UINT rotation = GetPrivateProfileIntW(L"Plotter", L"Rotation", 0, S.cfg.ini.c_str());
     S.cfg.rotation = rotation == 90 || rotation == 180 ? rotation : 0;
     S.cfg.bidi = GetPrivateProfileIntW(L"Plotter", L"Bidi", 0, S.cfg.ini.c_str()) != 0;
+    wchar_t theme[16]{};
+    GetPrivateProfileStringW(L"Plotter", L"Theme", L"", theme, std::size(theme), S.cfg.ini.c_str());
+    if (wcscmp(theme, L"Dark") == 0) S.cfg.theme = AppTheme::Dark;
+    else if (wcscmp(theme, L"Light") == 0) S.cfg.theme = AppTheme::Light;
+    else if (!theme[0]) {
+        const auto legacy = GetPrivateProfileIntW(L"Plotter", L"DarkMode", 2, S.cfg.ini.c_str());
+        if (legacy == 0) S.cfg.theme = AppTheme::Light;
+        else if (legacy == 1) S.cfg.theme = AppTheme::Dark;
+    }
+    S.cfg.darkMode = usesDarkMode(S.cfg.theme);
     std::wstring calibration = iniText(L"Calibration", L"1|1");
     size_t separator = calibration.find(L'|');
     if (separator != std::wstring::npos) {
@@ -461,6 +637,46 @@ void setStatus(const std::wstring& t, bool error) {
         S.statusError = error;
         renderStatus();
     }
+}
+
+std::wstring vegaEtaText() {
+    if (!S.vegaSession) return {};
+    if (S.vegaEtaSeconds < 0) return L"  |  Estimating time";
+    if (S.vegaEtaSeconds == 0) return L"  |  Finishing";
+    const auto seconds = S.vegaEtaSeconds;
+    const auto hours = seconds / 3600;
+    const auto minutes = seconds / 60 % 60;
+    std::wstring duration;
+    if (hours) duration = std::to_wstring(hours) + L"h ";
+    if (hours || minutes) duration += std::to_wstring(minutes) + L"m";
+    else duration = std::to_wstring(seconds) + L"s";
+    return L"  |  Est. " + duration + L" left";
+}
+
+bool reservePrinter() {
+    if (S.printerOwner) return true;
+    const HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Global\\RalvioliPlotter.VEGA");
+    if (mutex) {
+        const auto wait = WaitForSingleObject(mutex, 0);
+        if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
+            S.printerOwner = mutex;
+            return true;
+        }
+        CloseHandle(mutex);
+        if (wait == WAIT_TIMEOUT) {
+            setStatus(L"Another Ralvioli Plotter instance is using VEGA.", true);
+            return false;
+        }
+    }
+    setStatus(L"Could not reserve the VEGA connection.", true);
+    return false;
+}
+
+void releasePrinter() {
+    if (!S.printerOwner) return;
+    ReleaseMutex(S.printerOwner);
+    CloseHandle(S.printerOwner);
+    S.printerOwner = nullptr;
 }
 
 void updateUsbStatus() {
@@ -835,6 +1051,7 @@ void printCalibrationRectangle(HWND dialog) {
     }
 }
 INT_PTR CALLBACK calibrationDialog(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (const auto themed = themeDialog(hwnd, msg, wp, lp)) return themed;
     auto* factors = reinterpret_cast<cal::Factors*>(GetWindowLongPtrW(hwnd, DWLP_USER));
     if (msg == WM_DESTROY) {
         S.calibrationWindow = nullptr;
@@ -997,7 +1214,7 @@ void drawScene(HDC dc, int w, int h) {
         if (!S.message.empty()) {
             SelectObject(dc, S.font);
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, RGB(0x66, 0x66, 0x66));
+            SetTextColor(dc, S.cfg.darkMode ? kDarkMuted : RGB(0x66, 0x66, 0x66));
             RECT r{dp(20), h / 3, w - dp(20), h};
             std::wstring text = wide(S.message);
             DrawTextW(dc, text.c_str(), -1, &r, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
@@ -1018,9 +1235,7 @@ void drawScene(HDC dc, int w, int h) {
         int yt = Y(*pw);
         int yb = Y(0.0);
         RECT band{-1, yt, w + 1, yb};
-        HBRUSH br = CreateSolidBrush(RGB(0xf3, 0xf3, 0xf3));
-        FillRect(dc, &band, br);
-        DeleteObject(br);
+        FillRect(dc, &band, colorBrush(dc, S.cfg.darkMode ? kDarkSurface : RGB(243, 243, 243)));
         HPEN dash = CreatePen(PS_DASH, 1, RGB(0x88, 0x88, 0x88));
         HGDIOBJ old = SelectObject(dc, dash);
         SetBkMode(dc, TRANSPARENT);
@@ -1078,15 +1293,15 @@ void drawScene(HDC dc, int w, int h) {
             const int printed = layer.pct >= 100 ? right : std::clamp(
                 X(drawing.first + (drawing.last - drawing.first) * layer.pct / 100.0), left, right);
             feedOffset = drawing.offset;
-            drawRange(drawing.items, left, printed, kBarGreen, dp(2));
-            drawRange(drawing.items, printed, right, kColors[drawing.index % kColorCount], 1);
+            drawRange(drawing.items, left, printed, S.cfg.darkMode ? kDarkGreen : kBarGreen, dp(2));
+            drawRange(drawing.items, printed, right, layerColor(drawing.index), 1);
         }
         restoreDrawing();
         return;
     }
 
     const Layer& layer = S.layers[static_cast<size_t>(S.shown)];
-    const COLORREF color = kColors[static_cast<size_t>(S.shown) % kColorCount];
+    const COLORREF color = layerColor(static_cast<size_t>(S.shown));
     const auto geometry = previewFeedBox();
     const auto range = configuredFeedRange(geometry, S.calibration.feed, layer.from, layer.to);
     const int left = std::clamp(plotX(range.first), 0, w);
@@ -1094,10 +1309,11 @@ void drawScene(HDC dc, int w, int h) {
     const int printed = std::clamp(plotX(range.first + (range.last - range.first) * layer.pct / 100.0),
                                    left, right);
     const bool partial = layer.from > 0 || layer.to < 100;
-    drawRange(S.items, 0, partial ? left : 0, kFaint, 1);
-    drawRange(S.items, partial ? left : 0, printed, kBarGreen, dp(2));
+    const COLORREF faint = S.cfg.darkMode ? kDarkBorder : kFaint;
+    drawRange(S.items, 0, partial ? left : 0, faint, 1);
+    drawRange(S.items, partial ? left : 0, printed, S.cfg.darkMode ? kDarkGreen : kBarGreen, dp(2));
     drawRange(S.items, printed, partial ? right : w, color, 1);
-    drawRange(S.items, partial ? right : w, w, kFaint, 1);
+    drawRange(S.items, partial ? right : w, w, faint, 1);
     HPEN guide = CreatePen(PS_DASH, 1, RGB(95, 102, 111));
     HGDIOBJ previous = SelectObject(dc, guide);
     for (const int x : {rangeMarkerX(range.first), rangeMarkerX(range.last)}) {
@@ -1199,7 +1415,7 @@ void drawBandCursor(HDC dc, int width, int height) {
     const auto& cursor = *S.bandCursor;
     const int saved = SaveDC(dc);
     if (!saved) return;
-    const COLORREF blue = RGB(32, 83, 146);
+    const COLORREF blue = S.cfg.darkMode ? kDarkLayerColors[0] : RGB(32, 83, 146);
     const auto fraction = static_cast<double>(cursor.selected) / cursor.count;
     if (S.viewOk && cursor.layer >= 0) {
         std::optional<double> marker;
@@ -1228,7 +1444,7 @@ void drawBandCursor(HDC dc, int width, int height) {
     const int panelWidth = std::min(width - dp(16), dp(220));
     const int left = (width - panelWidth) / 2;
     RECT panel{left, dp(8), left + panelWidth, dp(46)};
-    FillRect(dc, &panel, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+    FillRect(dc, &panel, colorBrush(dc, S.cfg.darkMode ? kDarkBackground : RGB(255, 255, 255)));
     SelectObject(dc, S.bold);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, blue);
@@ -1239,7 +1455,7 @@ void drawBandCursor(HDC dc, int width, int height) {
                            L" of " + std::to_wstring(cursor.count);
     DrawTextW(dc, label.c_str(), -1, &text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     RECT track{left + dp(8), dp(34), left + panelWidth - dp(8), dp(40)};
-    FillRect(dc, &track, GetSysColorBrush(COLOR_3DFACE));
+    FillRect(dc, &track, S.cfg.darkMode ? colorBrush(dc, kDarkControl) : GetSysColorBrush(COLOR_3DFACE));
     const int x = track.left + static_cast<int>(std::lround((track.right - track.left) * fraction));
     RECT pointer{x - dp(2), track.top - dp(2), x + dp(2), track.bottom + dp(2)};
     HBRUSH marker = CreateSolidBrush(blue);
@@ -1265,7 +1481,7 @@ LRESULT CALLBACK PreviewProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 HDC mem = CreateCompatibleDC(dc);
                 HBITMAP bmp = CreateCompatibleBitmap(dc, w, h);
                 HGDIOBJ old = SelectObject(mem, bmp);
-                FillRect(mem, &rc, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+                FillRect(mem, &rc, colorBrush(mem, S.cfg.darkMode ? kDarkBackground : RGB(255, 255, 255)));
                 drawScene(mem, w, h);
                 drawBandCursor(mem, w, h);
                 drawPreviewArrows(mem);
@@ -1555,7 +1771,7 @@ void chooseUnit(int index, const RECT& chip) {
 
 void drawChip(HDC dc, const RECT& chip, const wchar_t* text, bool sel, bool arrow, COLORREF textColor) {
     HPEN pen = CreatePen(PS_SOLID, 1, sel ? RGB(0xff, 0xff, 0xff) : RGB(0x80, 0x80, 0x80));
-    HBRUSH fill = CreateSolidBrush(RGB(0xff, 0xff, 0xff));
+    HBRUSH fill = CreateSolidBrush(S.cfg.darkMode ? kDarkControl : RGB(255, 255, 255));
     HGDIOBJ oldPen = SelectObject(dc, pen);
     HGDIOBJ oldBrush = SelectObject(dc, fill);
     RoundRect(dc, chip.left, chip.top, chip.right, chip.bottom, dp(6), dp(6));
@@ -1572,11 +1788,11 @@ void drawChip(HDC dc, const RECT& chip, const wchar_t* text, bool sel, bool arro
         int cy = (chip.top + chip.bottom) / 2;
         POINT tri[3] = {{chip.right - dp(16), cy - dp(2)}, {chip.right - dp(8), cy - dp(2)},
                         {chip.right - dp(12), cy + dp(3)}};
-        HGDIOBJ blackBrush = SelectObject(dc, GetStockObject(BLACK_BRUSH));
+        HGDIOBJ oldArrowBrush = SelectObject(dc, colorBrush(dc, S.cfg.darkMode ? kDarkText : RGB(0, 0, 0)));
         HGDIOBJ nullPen = SelectObject(dc, GetStockObject(NULL_PEN));
         Polygon(dc, tri, 3);
         SelectObject(dc, nullPen);
-        SelectObject(dc, blackBrush);
+        SelectObject(dc, oldArrowBrush);
     }
 }
 
@@ -1671,8 +1887,8 @@ bool checkVega(Transport& usb, std::string& log, std::string& result, VegaStatus
     constexpr size_t frameSize = 8 + payloadSize + 2;
     std::string pending;
     std::string body;
-    const ULONGLONG deadline = GetTickCount64() + 2500;
-    for (int packet = 0; packet < 8 && GetTickCount64() < deadline; ++packet) {
+    const ULONGLONG deadline = winCompat::ticks() + 2500;
+    for (int packet = 0; packet < 8 && winCompat::ticks() < deadline; ++packet) {
         unsigned char buffer[512];
         size_t got = 0;
         if (!usb.read(buffer, sizeof(buffer), got, result)) return false;
@@ -1754,12 +1970,18 @@ struct VegaPosition {
     unsigned blankBefore = 0;
     unsigned selected = kNoBand;
 
+    // Artwork index corresponding to band zero of the current hardware job.
+    unsigned wireStart = 0;
+
+    unsigned packedNext() const { return next | (wireStart << 16); }
     unsigned nextArtwork() const { return std::max(next, blankBefore); }
     unsigned selectedArtwork() const { return selected == kNoBand ? nextArtwork() : selected; }
     unsigned packedPhase() const { return phase | (selected == kNoBand ? 0 : (selected + 1) << 3); }
     unsigned packedFlight() const { return inFlight | (blankBefore << 16); }
 
     void unpackSelection() {
+        wireStart = next >> 16;
+        next &= 0xffff;
         selected = (phase >> 3) ? (phase >> 3) - 1 : kNoBand;
         phase &= 7;
         blankBefore = inFlight >> 16;
@@ -1822,7 +2044,7 @@ struct RecoveryJournal {
     ~RecoveryJournal() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); }
 
     void append(unsigned job, const VegaPosition& position) const {
-        RecoveryEntry entry{job, position.packedPhase(), position.next, position.confirmed, position.packedFlight(), 0};
+        RecoveryEntry entry{job, position.packedPhase(), position.packedNext(), position.confirmed, position.packedFlight(), 0};
         entry.back() = recoveryChecksum(entry);
         DWORD bytes = 0;
         if (!WriteFile(file, entry.data(), sizeof(entry), &bytes, nullptr) ||
@@ -1830,9 +2052,10 @@ struct RecoveryJournal {
             throw std::runtime_error("Could not update autorecovery.pltsave. Print stopped.");
     }
 
-    bool removeOnClose() const {
-        FILE_DISPOSITION_INFO disposition{TRUE};
-        return SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof(disposition)) != FALSE;
+    bool closeAndRemove(const std::filesystem::path& path) {
+        CloseHandle(file);
+        file = INVALID_HANDLE_VALUE;
+        return DeleteFileW(path.c_str()) != FALSE;
     }
 };
 
@@ -1849,7 +2072,7 @@ void saveVegaSpool(const std::filesystem::path& path, const Settings& cfg,
         spoolWrite(out, cfg.pid);
         spoolWrite(out, static_cast<unsigned>(cfg.bidi));
         spoolWrite(out, position.packedPhase());
-        spoolWrite(out, position.next);
+        spoolWrite(out, position.packedNext());
         spoolWrite(out, position.confirmed);
         spoolWrite(out, position.packedFlight());
         spoolWrite(out, static_cast<unsigned>(jobs.size() - current));
@@ -1951,7 +2174,7 @@ void loadVegaSpool(const std::filesystem::path& path, Settings& cfg,
         if (editable) spoolRead(in, first);
         job.data.firstBand = first;
         if (job.data.bandCount == 0 || job.data.bandCount > 65535 || first > job.data.bandCount ||
-            (i == 0 && (position.confirmed > position.next || position.next > job.data.bandCount ||
+            (i == 0 && (position.wireStart > position.confirmed || position.confirmed > position.next || position.next > job.data.bandCount ||
                          position.inFlight > job.data.bandCount || position.nextArtwork() < first ||
                          position.blankBefore >= job.data.bandCount ||
                          (position.selected != kNoBand && (position.selected < first || position.selected > job.data.bandCount)))))
@@ -1988,7 +2211,7 @@ void loadVegaSpool(const std::filesystem::path& path, Settings& cfg,
         VegaPosition updated{phase, next, confirmed, inFlight};
         if (editable) updated.unpackSelection();
         if (job < current || job >= jobs.size() || updated.phase > VegaPosition::Finish ||
-            confirmed > next || next > jobs[job].data.bandCount || updated.inFlight > jobs[job].data.bandCount ||
+            updated.wireStart > confirmed || confirmed > updated.next || updated.next > jobs[job].data.bandCount || updated.inFlight > jobs[job].data.bandCount ||
             updated.nextArtwork() < jobs[job].data.firstBand || updated.blankBefore >= jobs[job].data.bandCount ||
             (updated.selected != kNoBand &&
              (updated.selected < jobs[job].data.firstBand || updated.selected > jobs[job].data.bandCount)) ||
@@ -2005,7 +2228,7 @@ bool printVega(Usb& usb, const VegaPrintData& data, const Job& job, const Settin
                HWND hwnd, std::string& result, VegaPosition& position,
                bool reconnecting, const std::function<void()>& saveIfRequested,
                bool* transportFailed = nullptr, const std::function<void()>& checkpoint = {},
-               bool* restartRequested = nullptr, bool* needsOrigin = nullptr) {
+               bool* restartRequested = nullptr, bool* idleRecovery = nullptr) {
     if (data.bandCount == 0 || !data.encodeBand) {
         result = "The job has no VEGA raster bands.";
         return false;
@@ -2014,7 +2237,7 @@ bool printVega(Usb& usb, const VegaPrintData& data, const Job& job, const Settin
     const auto checkBandSelection = [&] {
         if (!restartRequested || g_stop) return true;
         const unsigned selected = position.selectedArtwork();
-        if (!(needsOrigin && *needsOrigin)) {
+        if (!(idleRecovery && *idleRecovery)) {
             if (selected == position.nextArtwork()) return true;
             if (selected > position.nextArtwork() && selected < bandCount) {
                 position.blankBefore = selected;
@@ -2034,7 +2257,20 @@ bool printVega(Usb& usb, const VegaPrintData& data, const Job& job, const Settin
         } while (true);
         return !g_stop && checkBandSelection();
     };
+    // Each controller band is one scan group covering all enabled heads.
+    // The prepared job already uses 150 raster rows per active head per group.
+    ULONGLONG bandStarted = 0;
+    ULONGLONG measuredMs = 0;
+    unsigned measuredBands = 0;
     const auto progress = [&](unsigned consumed) {
+        LPARAM seconds = -1;
+        const unsigned remaining = bandCount - consumed;
+        if (!remaining) seconds = 0;
+        else if (measuredBands) {
+            const ULONGLONG divisor = 1000ULL * measuredBands;
+            seconds = static_cast<LPARAM>(std::max(1ULL, (measuredMs * remaining + divisor - 1) / divisor));
+        }
+        PostMessageW(hwnd, kMsgVegaEta, 0, seconds);
         const size_t confirmed = job.plan.bytes.size() * consumed / bandCount;
         const size_t display = job.index < 0 ? 100ULL * consumed / bandCount : confirmed;
         PostMessageW(hwnd, kMsgProg, job.index, static_cast<LPARAM>(display));
@@ -2082,7 +2318,13 @@ bool printVega(Usb& usb, const VegaPrintData& data, const Job& job, const Settin
             return false;
         }
         state = static_cast<int>(word & 0xffff);
+        if (state != 0) consumed += position.wireStart;
         if (trackBands && consumed > position.confirmed && consumed <= bandCount) {
+            if (bandStarted && !g_pause && state != 0x17 && consumed == position.confirmed + 1) {
+                measuredMs += winCompat::ticks() - bandStarted;
+                ++measuredBands;
+            }
+            bandStarted = 0;
             position.confirmed = consumed;
             if (checkpoint) checkpoint();
             progress(consumed);
@@ -2090,8 +2332,8 @@ bool printVega(Usb& usb, const VegaPrintData& data, const Job& job, const Settin
         return true;
     };
     const auto waitFor = [&](const char* stage, ULONGLONG timeout, auto ready) {
-        const auto limit = GetTickCount64() + timeout;
-        while (!g_stop && GetTickCount64() < limit) {
+        const auto limit = winCompat::ticks() + timeout;
+        while (!g_stop && winCompat::ticks() < limit) {
             if (!poll()) {
                 result = std::string(stage) + ": " + result;
                 return false;
@@ -2107,13 +2349,29 @@ bool printVega(Usb& usb, const VegaPrintData& data, const Job& job, const Settin
         return false;
     };
     if (g_stop || !poll()) return false;
-    if (reconnecting && state == 0 && position.phase != VegaPosition::New && needsOrigin) {
-        *needsOrigin = true;
+    if (reconnecting && state == 0 &&
+        (position.phase != VegaPosition::New || position.blankBefore > 0 || position.wireStart > 0 || position.selected != kNoBand)) {
         if (position.selected == kNoBand)
             position.selected = std::max({position.confirmed, position.blankBefore, data.firstBand});
+        if (idleRecovery) *idleRecovery = true;
+        saveIfRequested();
         PostMessageW(hwnd, kMsgReconnect, 0, 0);
         PostMessageW(hwnd, kMsgPauseState, TRUE, 0);
-        return waitPaused();
+        while (g_pause && !g_stop) {
+            saveIfRequested();
+            Sleep(100);
+        }
+        if (g_stop) return false;
+        saveIfRequested();
+        const unsigned start = position.selectedArtwork();
+        if (start == bandCount) return true;
+        position = {};
+        position.wireStart = position.next = position.confirmed = start;
+        if (idleRecovery) *idleRecovery = false;
+        if (checkpoint) checkpoint();
+        reconnecting = false;
+        progress(start);
+        PostMessageW(hwnd, kMsgPauseState, FALSE, 0);
     }
     if (position.phase == VegaPosition::New) {
         if (state != 0) {
@@ -2133,11 +2391,23 @@ bool printVega(Usb& usb, const VegaPrintData& data, const Job& job, const Settin
         Sleep(400);
         if (g_stop || !send(0x01, proto::frame(0x1E, proto::be16(0x62)))) return false;
         if (!waitFor("Job setup", 3000, [&] { return command == 0x62 && state == 0; })) return false;
-        if (!send(0x01, data.record)) return false;
+        auto record = data.record;
+        if (position.wireStart) {
+            size_t length = 0;
+            if (!proto::checkHeader(record.substr(0, 8), 0x0D, length, result) ||
+                length != 54 || !proto::checkBody(record.substr(0, 8), record.substr(8), result))
+                return false;
+            auto body = record.substr(8, length);
+            std::string count;
+            vega::appendBE32(count, bandCount - position.wireStart);
+            body.replace(38, count.size(), count);
+            record = proto::frame(0x0D, body);
+        }
+        if (!send(0x01, record)) return false;
         Sleep(260);
         if (g_stop || !send(0x01, proto::frame(0x3F, proto::be16(0x03)))) return false;
         if (!waitFor("Job header", 5000, [&] { return state == 0x02; })) return false;
-        if (!data.header.empty() && position.blankBefore == 0 && !send(0x01, data.header)) return false;
+        if (!data.header.empty() && position.blankBefore == 0 && position.wireStart == 0 && !send(0x01, data.header)) return false;
         Sleep(100);
         if (!send(0x01, proto::frame(0x3F, proto::be16(0x04)))) return false;
         position.phase = VegaPosition::Bands;
@@ -2176,11 +2446,12 @@ bool printVega(Usb& usb, const VegaPrintData& data, const Job& job, const Settin
         }
     }
     trackBands = true;
+    progress(position.confirmed);
 
     bool announceReconnect = reconnecting && position.phase == VegaPosition::Bands;
     std::string blankBand;
     const auto sendBand = [&](unsigned band, const char* stage) {
-        auto deadline = GetTickCount64() + 20000;
+        auto deadline = winCompat::ticks() + 20000;
         bool paused = false;
         for (;;) {
             if (g_stop) return false;
@@ -2196,6 +2467,7 @@ bool printVega(Usb& usb, const VegaPrintData& data, const Job& job, const Settin
                     if (!waitFor("Pause", 20000, [&] { return state == 0x17; })) return false;
                 }
                 paused = true;
+                bandStarted = 0;
                 if (announceReconnect) {
                     PostMessageW(hwnd, kMsgReconnect, 0, 0);
                     announceReconnect = false;
@@ -2213,13 +2485,13 @@ bool printVega(Usb& usb, const VegaPrintData& data, const Job& job, const Settin
                     if (!send(0x01, proto::frame(0x3F, proto::be16(0x09)))) return false;
                     paused = false;
                     PostMessageW(hwnd, kMsgPauseState, FALSE, 0);
-                    deadline = GetTickCount64() + 20000;
+                    deadline = winCompat::ticks() + 20000;
                 }
             } else {
                 const bool ready = cfg.bidi ? (state >= 0x15 && state <= 0x17) :
-                                   state == (band == 0 ? 0x15 : 0x16);
+                                   state == (band == position.wireStart ? 0x15 : 0x16);
                 if (!pauseRequested && ready && consumed == band) break;
-                if (GetTickCount64() >= deadline) {
+                if (winCompat::ticks() >= deadline) {
                     result = std::string(stage) + " timed out (VEGA state " +
                              std::to_string(state) + ", bands consumed " + std::to_string(consumed) + ").";
                     return false;
@@ -2243,6 +2515,7 @@ bool printVega(Usb& usb, const VegaPrintData& data, const Job& job, const Settin
             for (unsigned col = 0; col < columns; ++col) blankBand.append("\0\xC0\0\xC0", 4);
             blankBand.resize((blankBand.size() + vega::packetSize - 1) / vega::packetSize * vega::packetSize, '\0');
         }
+        if (band >= position.blankBefore) bandStarted = winCompat::ticks();
         const auto payload = band < position.blankBefore ? blankBand : data.encodeBand(band);
         if (payload.empty() || payload.size() % vega::packetSize != 0) {
             result = "Invalid VEGA raster band.";
@@ -2250,8 +2523,9 @@ bool printVega(Usb& usb, const VegaPrintData& data, const Job& job, const Settin
         }
         const std::string_view wire(payload);
         const auto packets = wire.size() / vega::packetSize;
-        const unsigned timing = data.header.empty() ? vega::bandTiming(packets, band == 0) :
-                               band == 0 ? 0x18 : 0x2D;
+        const bool firstWireBand = band == position.wireStart;
+        const unsigned timing = (data.header.empty() || position.wireStart) ? vega::bandTiming(packets, firstWireBand) :
+                               firstWireBand ? 0x18 : 0x2D;
         const auto begin = proto::frame(0x1C, proto::be16(0) + proto::be16(timing));
         position.inFlight = band + 1;
         if (checkpoint) checkpoint();
@@ -2269,7 +2543,7 @@ bool printVega(Usb& usb, const VegaPrintData& data, const Job& job, const Settin
         for (size_t offset = 0; offset < payload.size(); offset += vega::packetSize) {
             if (!send(0x02, wire.substr(offset, vega::packetSize))) return false;
         }
-        if (!send(0x01, proto::frame(0x1D, proto::be16(0) + proto::be16(band + 1)))) return false;
+        if (!send(0x01, proto::frame(0x1D, proto::be16(0) + proto::be16(band - position.wireStart + 1)))) return false;
         position.next = band + 1;
         position.inFlight = 0;
         if (checkpoint) checkpoint();
@@ -2295,7 +2569,7 @@ bool printVega(Usb& usb, const VegaPrintData& data, const Job& job, const Settin
     return waitFor("Return to idle", 6000, [&] { return state == 0; });
 }
 
-bool resetBeforeDisconnect(const Settings& cfg, std::string& result, Transport* existing = nullptr);
+bool resetBeforeDisconnect(const Settings& cfg, std::string& result, Transport* existing = nullptr, bool reopen = true);
 
 DWORD WINAPI vegaPrintThread(LPVOID p) {
     std::unique_ptr<ThreadArg> args(static_cast<ThreadArg*>(p));
@@ -2348,19 +2622,19 @@ DWORD WINAPI vegaPrintThread(LPVOID p) {
             const auto& job = args->jobs[current];
             const auto checkpoint = [&] { journal.append(static_cast<unsigned>(current), position); };
             unsigned shownBand = kNoBand;
-            bool needsOrigin = reconnecting && position.phase == VegaPosition::New && position.blankBefore > 0;
-            bool shownOrigin = false;
+            bool idleRecovery = false;
+            bool shownIdleRecovery = false;
             const auto saveIfRequested = [&] {
                 const unsigned seek = g_seekBand.exchange(kNoBand);
                 if (seek >= prepared.data.firstBand && seek <= prepared.data.bandCount) {
-                    position.selected = !needsOrigin && seek == position.nextArtwork() ? kNoBand : seek;
+                    position.selected = !idleRecovery && seek == position.nextArtwork() ? kNoBand : seek;
                     checkpoint();
                 }
-                if (g_pause && (shownBand != position.nextArtwork() || shownOrigin != needsOrigin)) {
+                if (g_pause && (shownBand != position.nextArtwork() || shownIdleRecovery != idleRecovery)) {
                     shownBand = position.nextArtwork();
-                    shownOrigin = needsOrigin;
+                    shownIdleRecovery = idleRecovery;
                     auto cursor = std::make_unique<BandCursor>(BandCursor{job.index, prepared.data.firstBand,
-                        prepared.data.bandCount, shownBand, position.selectedArtwork(), needsOrigin});
+                        prepared.data.bandCount, shownBand, position.selectedArtwork(), idleRecovery});
                     if (PostMessageW(args->hwnd, kMsgBandCursor, 0, reinterpret_cast<LPARAM>(cursor.get())))
                         cursor.release();
                 }
@@ -2383,11 +2657,12 @@ DWORD WINAPI vegaPrintThread(LPVOID p) {
                 bool done = false;
                 bool restart = false;
                 const bool opened = usb.open(result) && usb.enableRasterEndpoints(result);
+                g_vegaConnected = opened;
                 bool transportFailed = !opened;
                 if (opened)
                     done = printVega(usb, prepared.data, job, args->cfg, args->hwnd, result,
                                      position, reconnecting, saveIfRequested, &transportFailed, checkpoint,
-                                     &restart, &needsOrigin);
+                                     &restart, &idleRecovery);
                 if (restart && !g_stop) {
                     const unsigned selected = position.selectedArtwork();
                     if (selected >= prepared.data.bandCount) {
@@ -2397,11 +2672,15 @@ DWORD WINAPI vegaPrintThread(LPVOID p) {
                         position.blankBefore = selected;
                         checkpoint();
                         shownBand = kNoBand;
-                        needsOrigin = false;
+                        idleRecovery = false;
                         reconnecting = false;
+                        g_vegaConnected = false;
                         continue;
                     }
                 }
+                if (g_closing && g_resetOnDisconnect.exchange(false) && opened && !transportFailed)
+                    resetBeforeDisconnect(args->cfg, result, &usb, false);
+                g_vegaConnected = false;
                 usb.close();
                 if (done) {
                     PostMessageW(args->hwnd, kMsgDone, job.index, 0);
@@ -2422,22 +2701,23 @@ DWORD WINAPI vegaPrintThread(LPVOID p) {
                         : "Print paused. " + utf8(job.title) + ": " + result);
                 }
                 searching = transportFailed;
-                const auto retryAt = GetTickCount64() + 1000;
+                const auto retryAt = winCompat::ticks() + 1000;
                 while (!g_stop && !g_reconnect) {
                     saveIfRequested();
-                    if (transportFailed && GetTickCount64() >= retryAt) break;
+                    if (transportFailed && winCompat::ticks() >= retryAt) break;
                     Sleep(100);
                 }
                 reconnecting = true;
             }
             if (g_stop) PostMessageW(args->hwnd, kMsgDone, job.index, 1);
         }
-        if (allDone && !journal.removeOnClose())
+        if (allDone && !journal.closeAndRemove(recovery))
             postError(args->hwnd, "Print completed, but autorecovery.pltsave could not be deleted.");
     } catch (const std::exception& e) {
         if (!g_stop) postError(args->hwnd, e.what());
     }
-    if (g_resetOnDisconnect.exchange(false)) {
+    g_vegaConnected = false;
+    if (g_resetOnDisconnect.exchange(false) && !g_closing) {
         std::string result;
         const bool reset = resetBeforeDisconnect(args->cfg, result);
         PostMessageW(args->hwnd, kMsgVegaRecovery, reset ? 1 : 0, 0);
@@ -2511,6 +2791,7 @@ void updatePrintButton() {
 
 void setRunning(bool running) {
     S.running = running;
+    if (running) S.vegaEtaSeconds = -1;
     EnableWindow(S.btnAdd, !running);
     EnableWindow(S.btnRemove, !running);
     EnableWindow(S.editFrom, !running);
@@ -2580,9 +2861,9 @@ bool resetVega(Transport& usb, HANDLE disconnect, std::string& log, std::string&
         if (result.empty()) result = "Incomplete VEGA reset request.";
         return false;
     }
-    const auto limit = GetTickCount64() + 8000;
+    const auto limit = winCompat::ticks() + 8000;
     VegaStatus status = -1;
-    while (GetTickCount64() < limit && WaitForSingleObject(disconnect, 200) == WAIT_TIMEOUT) {
+    while (winCompat::ticks() < limit && WaitForSingleObject(disconnect, 200) == WAIT_TIMEOUT) {
         if (checkVega(usb, log, result, status) && (status & 0xffff) == 0 && plotterFault(status).empty()) {
             if (verifiedStatus) *verifiedStatus = status;
             return true;
@@ -2595,7 +2876,7 @@ bool resetVega(Transport& usb, HANDLE disconnect, std::string& log, std::string&
     return false;
 }
 
-bool resetBeforeDisconnect(const Settings& cfg, std::string& result, Transport* existing) {
+bool resetBeforeDisconnect(const Settings& cfg, std::string& result, Transport* existing, bool reopen) {
     const HANDLE cancel = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!cancel) {
         result = "Could not create the VEGA reset event.";
@@ -2605,6 +2886,10 @@ bool resetBeforeDisconnect(const Settings& cfg, std::string& result, Transport* 
     if (existing && resetVega(*existing, cancel, log, result)) {
         CloseHandle(cancel);
         return true;
+    }
+    if (!reopen) {
+        CloseHandle(cancel);
+        return false;
     }
     if (existing) existing->close();
     const int timeout = std::min(cfg.timeoutMs, 2000);
@@ -2650,12 +2935,12 @@ bool cleanVegaHeads(Transport& usb, std::string& log, std::string& result) {
     }
     Sleep(1000);
     if (!send(0x2D)) return false;
-    const auto deadline = GetTickCount64() + 8000;
+    const auto deadline = winCompat::ticks() + 8000;
     do {
         if (!checkVega(usb, log, result, status)) return false;
         if ((status & 0xffff) == 0) return true;
         Sleep(200);
-    } while (GetTickCount64() < deadline);
+    } while (winCompat::ticks() < deadline);
     result = "The VEGA did not return to idle after head cleaning.";
     return false;
 }
@@ -2706,7 +2991,7 @@ DWORD WINAPI monitorVega(LPVOID p) {
         if (!usb && _wcsicmp(cfg.backend.c_str(), L"libusbK") != 0)
             open(std::make_unique<WinUsbTransport>(cfg.vid, cfg.pid, cfg.pipe, timeout));
     };
-    const auto deadline = GetTickCount64() + 8000;
+    const auto deadline = winCompat::ticks() + 8000;
     std::string log;
     VegaStatus word = -1;
     while (WaitForSingleObject(connection->disconnect, 0) == WAIT_TIMEOUT) {
@@ -2714,7 +2999,7 @@ DWORD WINAPI monitorVega(LPVOID p) {
         if (usb && g_paperStopPending && sendPaperCommand(*usb, 0x1C, result)) g_paperStopPending = false;
         if (usb && !g_paperStopPending && checkVega(*usb, log, result, word)) break;
         usb.reset();
-        if (!connection->resetOnConnect || GetTickCount64() >= deadline ||
+        if (!connection->resetOnConnect || winCompat::ticks() >= deadline ||
             WaitForSingleObject(connection->disconnect, 250) != WAIT_TIMEOUT) break;
     }
     if (usb && connection->resetOnConnect &&
@@ -2726,6 +3011,7 @@ DWORD WINAPI monitorVega(LPVOID p) {
             usb.reset();
         }
     }
+    g_vegaConnected = static_cast<bool>(usb);
     while (usb && WaitForSingleObject(connection->disconnect, 0) == WAIT_TIMEOUT) {
         PostMessageW(connection->hwnd, kMsgUsbResult, static_cast<WPARAM>(word + 1), 0);
         if (WaitForSingleObject(connection->disconnect, 500) != WAIT_TIMEOUT) break;
@@ -2744,9 +3030,10 @@ DWORD WINAPI monitorVega(LPVOID p) {
         result.clear();
         if (!checkVega(*usb, log, result, word)) break;
     }
-    if (g_resetOnDisconnect.exchange(false)) {
+    g_vegaConnected = false;
+    if (g_resetOnDisconnect.exchange(false) && usb) {
         result.clear();
-        if (resetBeforeDisconnect(cfg, result, usb.get()))
+        if (resetBeforeDisconnect(cfg, result, usb.get(), false))
             PostMessageW(connection->hwnd, kMsgVegaRecovery, 1, 0);
         else if (result.empty()) result = "Could not reset VEGA before disconnecting.";
     } else if (WaitForSingleObject(connection->disconnect, 0) == WAIT_OBJECT_0) result.clear();
@@ -2767,14 +3054,16 @@ DWORD WINAPI monitorVega(LPVOID p) {
 
 void testUsb(bool afterPrint = false, bool reset = false) {
     if (S.connectionThread) {
-        g_resetOnDisconnect = true;
+        g_resetOnDisconnect = g_vegaConnected.load();
         SetEvent(S.disconnect);
         EnableWindow(S.btnTestUsb, FALSE);
         updatePrintButton();
         return;
     }
+    if (!reservePrinter()) return;
     S.disconnect = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!S.disconnect) {
+        releasePrinter();
         setStatus(L"Could not create the USB connection event.", true);
         return;
     }
@@ -2785,6 +3074,7 @@ void testUsb(bool afterPrint = false, bool reset = false) {
         delete raw;
         CloseHandle(S.disconnect);
         S.disconnect = nullptr;
+        releasePrinter();
         setStatus(L"Could not start the USB connection.", true);
         return;
     }
@@ -3050,7 +3340,7 @@ void createControls(HWND hwnd) {
     SendMessageW(S.toolsLabel, WM_SETFONT, reinterpret_cast<WPARAM>(S.bold), TRUE);
     S.btnAdvancePaper = addButton(hwnd, ID_ADVANCE_PAPER, L"Advance paper", 20, dp(6), false);
     S.btnCleanHeads = addButton(hwnd, ID_CLEAN_HEADS, L"Clean heads", 20, dp(6), false);
-    S.btnServerConfig = addButton(hwnd, ID_SERVER_CONFIG, L"Configuration", 24, 0, false);
+    S.btnServerConfig = addButton(hwnd, ID_SERVER_CONFIG, L"Configuration", 24, dp(12), false);
     updatePrintButton();
     EnableWindow(S.btnStop, FALSE);
 
@@ -3153,7 +3443,10 @@ void drawListItem(DRAWITEMSTRUCT* di) {
         return;
     }
     bool sel = (di->itemState & ODS_SELECTED) != 0;
-    FillRect(di->hDC, &di->rcItem, GetSysColorBrush(sel ? COLOR_HIGHLIGHT : COLOR_WINDOW));
+    const auto foreground = S.cfg.darkMode ? kDarkText : sel ? GetSysColor(COLOR_HIGHLIGHTTEXT) : kInk;
+    const auto background = S.cfg.darkMode ? colorBrush(di->hDC, sel ? kDarkSelection : kDarkSurface)
+                                          : GetSysColorBrush(sel ? COLOR_HIGHLIGHT : COLOR_WINDOW);
+    FillRect(di->hDC, &di->rcItem, background);
     int len = static_cast<int>(SendMessageW(di->hwndItem, LB_GETTEXTLEN, di->itemID, 0));
     std::vector<wchar_t> text(static_cast<size_t>(std::max(len, 0)) + 1, 0);
     SendMessageW(di->hwndItem, LB_GETTEXT, di->itemID, reinterpret_cast<LPARAM>(text.data()));
@@ -3162,7 +3455,8 @@ void drawListItem(DRAWITEMSTRUCT* di) {
     if (layer && layer->pct > 0) {
         RECT filled = di->rcItem;
         filled.right = filled.left + MulDiv(filled.right - filled.left, layer->pct, 100);
-        HBRUSH green = CreateSolidBrush(sel ? RGB(20, 111, 51) : RGB(201, 237, 207));
+        HBRUSH green = CreateSolidBrush(S.cfg.darkMode ? RGB(39, 81, 61) :
+                                        sel ? RGB(20, 111, 51) : RGB(201, 237, 207));
         FillRect(di->hDC, &filled, green);
         DeleteObject(green);
     }
@@ -3177,33 +3471,34 @@ void drawListItem(DRAWITEMSTRUCT* di) {
         int sw = textWidth(layer->status.c_str(), S.font);
         RECT sr = r;
         sr.left = r.right - sw;
-        COLORREF sc = sel ? GetSysColor(COLOR_HIGHLIGHTTEXT) : kInk;
+        COLORREF sc = foreground;
         if (!sel && (layer->status == L"error" || layer->status == L"too wide")) {
-            sc = RGB(0xc6, 0x28, 0x28);
+            sc = S.cfg.darkMode ? kDarkError : RGB(0xc6, 0x28, 0x28);
         } else if (!sel && layer->status == L"done") {
-            sc = kBarGreen;
+            sc = S.cfg.darkMode ? kDarkGreen : kBarGreen;
         }
         SetTextColor(di->hDC, sc);
         DrawTextW(di->hDC, layer->status.c_str(), -1, &sr, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
         r.right -= sw + dp(8);
     }
-    SetTextColor(di->hDC, sel ? GetSysColor(COLOR_HIGHLIGHTTEXT) : kColors[di->itemID % kColorCount]);
+    SetTextColor(di->hDC, sel ? foreground : layerColor(di->itemID));
     DrawTextW(di->hDC, text.data(), -1, &r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     int unit = has ? layer->unit : 0;
     bool noHeader = has && layer->noHeader;
     drawChip(di->hDC, headerChipRect(di->rcItem), noHeader ? L"Header: off" : L"Header: on", sel, false,
-             noHeader ? RGB(0xc6, 0x28, 0x28) : RGB(0x20, 0x20, 0x20));
+             noHeader ? (S.cfg.darkMode ? kDarkError : RGB(0xc6, 0x28, 0x28)) :
+                        (S.cfg.darkMode ? kDarkText : kInk));
     RECT unitRect = unitChipRect(di->rcItem);
-    drawChip(di->hDC, unitRect, kUnitShort[unit], sel, true, RGB(0x20, 0x20, 0x20));
+    drawChip(di->hDC, unitRect, kUnitShort[unit], sel, true, S.cfg.darkMode ? kDarkText : kInk);
     if (di->itemID < S.boxes.size() && S.boxes[di->itemID]) {
         const auto& box = *S.boxes[di->itemID];
         wchar_t width[48]{};
         std::swprintf(width, std::size(width), L"%.1f cm",
-                      (box.y1 - box.y0) * S.calibration.across / rm::kUnitsPerCm);
+                      (box.y1 - box.y0) / rm::kUnitsPerCm);
         const auto length = formatLength(selectedLength(di->itemID)) + L"  ×  " + width;
         RECT lengthRect{unitRect.right + dp(6), unitRect.top, di->rcItem.right - dp(8), unitRect.bottom};
-        SetTextColor(di->hDC, sel ? GetSysColor(COLOR_HIGHLIGHTTEXT) : kInk);
+        SetTextColor(di->hDC, foreground);
         DrawTextW(di->hDC, length.c_str(), -1, &lengthRect,
                   DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
@@ -3224,13 +3519,18 @@ void applyRange() {
 
 INT_PTR CALLBACK historyDialog(HWND dialog, UINT msg, WPARAM wParam, LPARAM lParam);
 
-INT_PTR CALLBACK ServerConfigProc(HWND dialog, UINT msg, WPARAM wParam, LPARAM) {
+INT_PTR CALLBACK ServerConfigProc(HWND dialog, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (const auto themed = themeDialog(dialog, msg, wParam, lParam)) return themed;
     if (msg == WM_INITDIALOG) {
         const auto set = [&](int id, double value) {
             wchar_t number[48];
             swprintf(number, std::size(number), L"%.8g", value);
             SetDlgItemTextW(dialog, id, number);
         };
+        const HWND theme = GetDlgItem(dialog, IDC_APP_THEME);
+        for (const auto* label : kThemeLabels)
+            SendMessageW(theme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
+        SendMessageW(theme, CB_SETCURSEL, static_cast<WPARAM>(S.cfg.theme), 0);
         set(IDC_RIGHT_MARGIN, S.cfg.rightMarginMm);
         set(IDC_SPACING, S.cfg.spacingMm);
         set(IDC_SHIFT, S.cfg.shift);
@@ -3380,6 +3680,15 @@ INT_PTR CALLBACK ServerConfigProc(HWND dialog, UINT msg, WPARAM wParam, LPARAM) 
         swprintf(number, std::size(number), L"%.8g", value);
         WritePrivateProfileStringW(L"Plotter", key, number, S.cfg.ini.c_str());
     };
+    const auto theme = SendDlgItemMessageW(dialog, IDC_APP_THEME, CB_GETCURSEL, 0, 0);
+    if (theme >= 0 && theme < static_cast<LRESULT>(std::size(kThemeKeys))) {
+        if (WritePrivateProfileStringW(L"Plotter", L"Theme", kThemeKeys[theme], S.cfg.ini.c_str())) {
+            S.cfg.theme = static_cast<AppTheme>(theme);
+            updateAppTheme(S.hwnd);
+        } else {
+            setStatus(L"Could not save the theme preference.", true);
+        }
+    }
     save(L"RightMarginMm", margin);
     save(L"SpacingMm", spacing);
     save(L"ShiftMm", shift);
@@ -3429,7 +3738,8 @@ void appendPrintHistory(const std::wstring& title, const std::wstring& outcome, 
     stream << utf8(std::wstring(date) + L"  " + title + L"  " + outcome + L"  " + std::to_wstring(pct) + L"%") << "\r\n";
 }
 
-INT_PTR CALLBACK historyDialog(HWND dialog, UINT msg, WPARAM wParam, LPARAM) {
+INT_PTR CALLBACK historyDialog(HWND dialog, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (const auto themed = themeDialog(dialog, msg, wParam, lParam)) return themed;
     if (msg == WM_INITDIALOG) {
         std::ifstream input(printHistoryPath(), std::ios::binary);
         if (input) {
@@ -3508,7 +3818,7 @@ void startMaintenancePattern(bool squares) {
 
 std::filesystem::path choosePrintState(bool saving) {
     wchar_t path[32768]{};
-    if (saving) wcscpy_s(path, L"VEGA Print.pltsave");
+    if (saving) std::copy_n(L"VEGA Print.pltsave", std::size(L"VEGA Print.pltsave"), path);
     OPENFILENAMEW dialog{};
     dialog.lStructSize = sizeof(dialog);
     dialog.hwndOwner = S.hwnd;
@@ -3530,7 +3840,7 @@ std::filesystem::path choosePrintState(bool saving) {
 }
 
 void startSavedPrint(std::filesystem::path path) {
-    if (path.empty() || S.running || S.maintenanceRunning || g_paperStopPending) return;
+    if (path.empty() || S.running || S.maintenanceRunning || g_paperStopPending || !reservePrinter()) return;
     auto args = std::make_unique<ThreadArg>();
     args->cfg = S.cfg;
     args->hwnd = S.hwnd;
@@ -3561,6 +3871,9 @@ void startSavedPrint(std::filesystem::path path) {
 
 LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+        case WM_SETTINGCHANGE:
+            if (S.cfg.theme == AppTheme::System) updateAppTheme(hwnd);
+            return 0;
         case WM_DROPFILES:
             addDroppedFiles(reinterpret_cast<HDROP>(wParam));
             return 0;
@@ -3568,6 +3881,8 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             S.hwnd = hwnd;
             S.updating = true;
             createControls(hwnd);
+            EnumChildWindows(hwnd, themeButtons, 0);
+            applyTitleBarTheme(hwnd);
             DragAcceptFiles(hwnd, TRUE);
             DragAcceptFiles(S.list, TRUE);
             DragAcceptFiles(S.preview, TRUE);
@@ -3607,6 +3922,19 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
         }
+        case WM_ERASEBKGND:
+            if (S.cfg.darkMode) {
+                RECT bounds;
+                GetClientRect(hwnd, &bounds);
+                HDC dc = reinterpret_cast<HDC>(wParam);
+                FillRect(dc, &bounds, colorBrush(dc, kDarkBackground));
+                return TRUE;
+            }
+            break;
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX:
+            if (S.cfg.darkMode) return darkControlColors(reinterpret_cast<HDC>(wParam), kDarkSurface);
+            break;
         case WM_CTLCOLORSTATIC:
             for (size_t i = 0; i < std::size(S.indicators); ++i) {
                 if (reinterpret_cast<HWND>(lParam) != S.indicators[i]) continue;
@@ -3616,6 +3944,9 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 const HBRUSH brush = good ? S.goodIndicator : S.faultIndicator;
                 if (!brush) break;
                 const HDC dc = reinterpret_cast<HDC>(wParam);
+                if (S.cfg.darkMode)
+                    return darkControlColors(dc, good ? RGB(30, 60, 44) : RGB(73, 40, 45),
+                                             good ? kDarkGreen : kDarkError);
                 SetTextColor(dc, good ? RGB(0x15, 0x4d, 0x26) : RGB(0x65, 0x1b, 0x1b));
                 SetBkMode(dc, TRANSPARENT);
                 return reinterpret_cast<LRESULT>(brush);
@@ -3624,10 +3955,12 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 HDC dc = reinterpret_cast<HDC>(wParam);
                 const bool error = S.statusError || !S.queueWarning.empty() || !plotterFault(S.statusWord).empty() ||
                                    !inkStatusWarning(S.statusWord).empty() || !paperStatusWarning(S.statusWord).empty();
+                if (S.cfg.darkMode) return darkControlColors(dc, kDarkSurface, error ? kDarkError : kDarkText);
                 SetTextColor(dc, error ? RGB(0xc6, 0x28, 0x28) : RGB(0x20, 0x20, 0x20));
                 SetBkColor(dc, GetSysColor(COLOR_BTNFACE));
                 return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
             }
+            if (S.cfg.darkMode) return darkControlColors(reinterpret_cast<HDC>(wParam), kDarkBackground);
             break;
         case WM_COMMAND:
             switch (LOWORD(wParam)) {
@@ -3682,7 +4015,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (S.vegaSession && S.running && !g_stop && !S.waitingForReconnect && !S.savingPrint) {
                         const bool pause = !g_pause;
                         if (!pause && S.bandCursor &&
-                            (S.bandCursor->needsOrigin || S.bandCursor->selected < S.bandCursor->natural) &&
+                            (!S.bandCursor->idleRecovery && S.bandCursor->selected < S.bandCursor->natural) &&
                             S.bandCursor->selected < S.bandCursor->count &&
                             MessageBoxW(hwnd, L"Align the paper at the original start of this job before restarting. "
                                                L"VEGA will advance past earlier bands without printing them. Continue?",
@@ -3747,18 +4080,21 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     break;
             }
             return 0;
+        case kMsgVegaEta:
+            S.vegaEtaSeconds = lParam;
+            return 0;
         case kMsgProg: {
             if (static_cast<int>(wParam) == -1) {
                 if (!g_stop && !g_pause) {
                     const auto progress = L"Printing test rectangle on VEGA — " + std::to_wstring(lParam) + L"%";
-                    setStatus(progress, false);
+                    setStatus(progress + vegaEtaText(), false);
                     if (S.calibrationWindow)
                         SetDlgItemTextW(S.calibrationWindow, IDC_TEST_RECT_STATUS, progress.c_str());
                 }
                 return 0;
             }
             if (static_cast<int>(wParam) == -2) {
-                if (!g_stop && !g_pause) setStatus(L"Printing on VEGA \u2014 " + std::to_wstring(lParam) + L"%", false);
+                if (!g_stop && !g_pause) setStatus(L"Printing on VEGA \u2014 " + std::to_wstring(lParam) + L"%" + vegaEtaText(), false);
                 return 0;
             }
             size_t i = static_cast<size_t>(wParam);
@@ -3772,7 +4108,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             invalidateRow(static_cast<int>(i));
             if (!g_stop && !g_pause) {
                 setStatus(std::wstring(L"Printing ") + baseName(l.path) +
-                          L" — " + std::to_wstring(l.pct) + L"%", false);
+                          L" — " + std::to_wstring(l.pct) + L"%" + vegaEtaText(), false);
             }
             if (static_cast<int>(i) == S.shown) {
                 InvalidateRect(S.preview, nullptr, FALSE);
@@ -3873,7 +4209,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (S.running && g_pause && !g_stop && cursor->count) {
                 if (S.bandCursor && S.bandCursor->layer == cursor->layer &&
                     S.bandCursor->natural == cursor->natural &&
-                    (S.bandCursor->needsOrigin == cursor->needsOrigin ||
+                    (S.bandCursor->idleRecovery == cursor->idleRecovery ||
                      S.bandCursor->selected != S.bandCursor->natural))
                     cursor->selected = S.bandCursor->selected;
                 S.bandCursor = *cursor;
@@ -3934,6 +4270,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     updatePrintButton();
                     return 0;
                 }
+                releasePrinter();
                 S.reconnectingAfterPrint = false;
                 S.maintenanceRunning = false;
                 g_maintenance.store(MaintenanceAction::None);
@@ -3977,12 +4314,19 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 testUsb(false, true);
                 updatePrintButton();
             } else if (wParam && !g_stop) testUsb(true);
+            else releasePrinter();
             updateUsbStatus();
             showStatus();
             return 0;
-        case WM_CLOSE:
+        case WM_CLOSE: {
+            const bool connected = g_vegaConnected.load();
+            if (connected && MessageBoxW(hwnd,
+                L"Are you sure you want to close? This will reset and disconnect VEGA.",
+                L"Close Ralvioli Plotter", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+                return 0;
             S.resetPending = false;
-            g_resetOnDisconnect = true;
+            g_closing = true;
+            g_resetOnDisconnect = connected && g_vegaConnected.load();
             g_stop = true;
             if (S.connectionThread) {
                 SetEvent(S.disconnect);
@@ -3991,22 +4335,15 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 while (PeekMessageW(&pending, hwnd, kMsgUsbResult, kMsgHeadCleanDone, PM_REMOVE))
                     DispatchMessageW(&pending);
             }
-            if (S.running) {
-                g_stop = true;
-                if (S.thread != nullptr) {
-                    WaitForSingleObject(S.thread, INFINITE);
-                }
-            }
-            if (g_resetOnDisconnect.exchange(false)) {
-                std::string detail;
-                resetBeforeDisconnect(S.cfg, detail);
-            }
+            if (S.thread) WaitForSingleObject(S.thread, INFINITE);
             DestroyWindow(hwnd);
             return 0;
+        }
         case WM_DESTROY:
             if (S.goodIndicator) DeleteObject(S.goodIndicator);
             if (S.faultIndicator) DeleteObject(S.faultIndicator);
             S.goodIndicator = S.faultIndicator = nullptr;
+            releasePrinter();
             KillTimer(hwnd, kUsbStatusTimer);
             PostQuitMessage(0);
             return 0;

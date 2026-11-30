@@ -1,3 +1,9 @@
 // Declares the Windows resources compiled into the RalvioliMerger executable.
 1 ICON "RalvioliMerger.ico"
+#ifdef RALVIOLI_XP
+1 24 "RalvioliXP.manifest"
+#else
 1 24 "RalvioliApp.manifest"
+#endif
+
+#include "SuiteTheme.rcinc"
