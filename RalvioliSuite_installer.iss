@@ -2,7 +2,7 @@
 [Setup]
 AppId={{E2A9C4B1-7D3F-4B58-A6C2-91F0D5E8B3A7}
 AppName=Ralvioli Suite
-AppVersion=1.1.6
+AppVersion=1.1.7
 AppPublisher=Ralvioli
 #ifdef XpSetup
 DefaultDirName={pf}\Ralvioli Suite
@@ -15,7 +15,11 @@ OutputDir=build
 #ifdef XpSetup
 OutputBaseFilename=Ralvioli Suite XP x64 Setup
 #else
-OutputBaseFilename=Ralvioli Suite Setup
+#ifdef X86Setup
+OutputBaseFilename=Ralvioli-Suite-x86-Setup
+#else
+OutputBaseFilename=Ralvioli-Suite-x64-Setup
+#endif
 #endif
 SetupIconFile=RalvioliMerger.ico
 UninstallDisplayIcon={uninstallexe}
@@ -27,8 +31,12 @@ ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
 #else
 WizardStyle=modern
+#ifdef X86Setup
+ArchitecturesAllowed=x86compatible
+#else
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+#endif
 #endif
 PrivilegesRequired=admin
 
@@ -50,7 +58,11 @@ Name: "algotexdriver"; Description: "Install the Algotex VEGA USB driver"; Flags
 #define AppBuildDir "build\xp-x64"
 #define DesktopDir "{commondesktop}"
 #else
+#ifdef X86Setup
+#define AppBuildDir "build\x86"
+#else
 #define AppBuildDir "build"
+#endif
 #define DesktopDir "{autodesktop}"
 #endif
 
@@ -58,7 +70,12 @@ Name: "algotexdriver"; Description: "Install the Algotex VEGA USB driver"; Flags
 Source: "{#AppBuildDir}\Ralvioli Merger.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: merger
 Source: "{#AppBuildDir}\Ralvioli Viewer.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: viewer
 Source: "{#AppBuildDir}\Ralvioli Plotter.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: plotter or merger
+Source: "RalvioliPlotter.ini"; DestDir: "{app}"; DestName: "Ralvioli Plotter.ini"; Permissions: users-modify; Flags: onlyifdoesntexist uninsneveruninstall; Components: plotter or merger
+#ifdef X86Setup
+Source: "drivers\Algotex_USB_Plotter\libusbK-x86.dll"; DestDir: "{app}"; DestName: "libusbK.dll"; Flags: ignoreversion; Components: plotter or merger
+#else
 Source: "drivers\Algotex_USB_Plotter\libusbK.dll"; DestDir: "{app}"; Flags: ignoreversion; Components: plotter or merger
+#endif
 Source: "drivers\Algotex_USB_Plotter\InstallDriver.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall; Components: plotter; Tasks: algotexdriver
 
 [Run]

@@ -6,6 +6,7 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <stdio.h>
 
 #include <algorithm>
@@ -147,6 +148,7 @@ struct Settings {
     int timeoutMs = 2000;
     std::wstring backend;
     std::wstring ini;
+    std::filesystem::path stateDirectory;
 };
 
 struct ThreadArg;
@@ -520,15 +522,26 @@ void loadSettings() {
     std::wstring p(path);
     size_t dot = p.find_last_of(L'.');
     S.cfg.ini = (dot == std::wstring::npos ? p : p.substr(0, dot)) + L".ini";
-    if (GetFileAttributesW(S.cfg.ini.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        wchar_t local[MAX_PATH * 2]{};
-        DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", local, static_cast<DWORD>(std::size(local)));
-        if (length && length < std::size(local)) {
-            std::wstring directory = std::wstring(local) + L"\\Ralvioli Suite";
-            if (CreateDirectoryW(directory.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS) {
-                S.cfg.ini = directory + L"\\Ralvioli Plotter.ini";
-            }
-        }
+    const auto installedDirectory = std::filesystem::path(S.cfg.ini).parent_path();
+    std::filesystem::path appData;
+    wchar_t local[MAX_PATH]{};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, local))) {
+        const auto directory = std::filesystem::path(local) / L"Ralvioli Suite";
+        if (CreateDirectoryW(directory.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS)
+            appData = directory;
+    }
+    const DWORD attributes = GetFileAttributesW(S.cfg.ini.c_str());
+    const bool hasSidecar = attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+    if (!hasSidecar && !appData.empty()) S.cfg.ini = (appData / L"Ralvioli Plotter.ini").wstring();
+
+    S.cfg.stateDirectory = std::filesystem::path(S.cfg.ini).parent_path();
+    if (hasSidecar && !appData.empty() && appData != installedDirectory) {
+        // Program Files grants write access to the INI only. Recovery and logs need a writable directory.
+        const HANDLE directory = CreateFileW(installedDirectory.c_str(), FILE_ADD_FILE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (directory == INVALID_HANDLE_VALUE) S.cfg.stateDirectory = appData;
+        else CloseHandle(directory);
     }
     S.cfg.paperWidthCm = positiveNumber(iniText(L"WidthCm", L"195")).value_or(195);
     S.cfg.vid = static_cast<UINT>(std::wcstoul(iniText(L"Vid", L"135D").c_str(), nullptr, 16));
@@ -2028,7 +2041,7 @@ std::string readSpoolBytes(std::istream& in, uint32_t limit) {
 }
 
 std::filesystem::path autoRecoveryPath(const Settings& cfg) {
-    return std::filesystem::path(cfg.ini).parent_path() / L"autorecovery.pltsave";
+    return cfg.stateDirectory / L"autorecovery.pltsave";
 }
 
 using RecoveryEntry = std::array<uint32_t, 6>;
@@ -2302,7 +2315,7 @@ bool printVega(Usb& usb, const VegaPrintData& data, const Job& job, const Settin
         if (!checkVega(usb, log, result, word, &consumed, &command)) {
             if (transportFailed) *transportFailed = true;
             publish(-2);
-            const auto path = std::filesystem::path(cfg.ini).replace_extension(L".usb.txt");
+            const auto path = cfg.stateDirectory / std::filesystem::path(cfg.ini).filename().replace_extension(L".usb.txt");
             if (FILE* file = _wfopen(path.c_str(), L"wb")) {
                 log += result + "\n";
                 fwrite(log.data(), 1, log.size(), file);
@@ -2729,9 +2742,13 @@ DWORD WINAPI vegaPrintThread(LPVOID p) {
     return 0;
 }
 
+BOOL CALLBACK continueWindowsPrint(HDC, int) {
+    return !g_stop;
+}
+
 DWORD WINAPI printThread(LPVOID p) {
     std::unique_ptr<ThreadArg> a(static_cast<ThreadArg*>(p));
-    SetAbortProc(a->printer, [](HDC, int) -> BOOL { return !g_stop; });
+    SetAbortProc(a->printer, continueWindowsPrint);
     for (const Job& job : a->jobs) {
         if (g_stop) break;
         std::string error;
@@ -3038,8 +3055,7 @@ DWORD WINAPI monitorVega(LPVOID p) {
         else if (result.empty()) result = "Could not reset VEGA before disconnecting.";
     } else if (WaitForSingleObject(connection->disconnect, 0) == WAIT_OBJECT_0) result.clear();
     else {
-        auto path = std::filesystem::path(cfg.ini);
-        path.replace_extension(L".usb.txt");
+        const auto path = cfg.stateDirectory / std::filesystem::path(cfg.ini).filename().replace_extension(L".usb.txt");
         if (FILE* file = _wfopen(path.c_str(), L"wb")) {
             log += result + "\n";
             fwrite(log.data(), 1, log.size(), file);
@@ -3531,6 +3547,7 @@ INT_PTR CALLBACK ServerConfigProc(HWND dialog, UINT msg, WPARAM wParam, LPARAM l
         for (const auto* label : kThemeLabels)
             SendMessageW(theme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
         SendMessageW(theme, CB_SETCURSEL, static_cast<WPARAM>(S.cfg.theme), 0);
+        set(IDC_PAPER_WIDTH, S.cfg.paperWidthCm);
         set(IDC_RIGHT_MARGIN, S.cfg.rightMarginMm);
         set(IDC_SPACING, S.cfg.spacingMm);
         set(IDC_SHIFT, S.cfg.shift);
@@ -3612,7 +3629,13 @@ INT_PTR CALLBACK ServerConfigProc(HWND dialog, UINT msg, WPARAM wParam, LPARAM l
         if (SendMessageW(GetFocus(), EM_GETMODIFY, 0, 0)) synchronizeLabels(focused);
     }
 
-    const double width = S.cfg.paperWidthCm * 10;
+    const double paperWidth = read(IDC_PAPER_WIDTH);
+    const double width = paperWidth * 10;
+    if (!(width > 0) || !std::isfinite(width * rm::kUnitsPerCm)) {
+        MessageBoxW(dialog, L"Enter a positive paper width in centimeters.", L"Configuration", MB_OK | MB_ICONWARNING);
+        SetFocus(GetDlgItem(dialog, IDC_PAPER_WIDTH));
+        return TRUE;
+    }
     const double margin = read(IDC_RIGHT_MARGIN);
     const double spacing = read(IDC_SPACING);
     const double shift = read(IDC_SHIFT);
@@ -3660,6 +3683,7 @@ INT_PTR CALLBACK ServerConfigProc(HWND dialog, UINT msg, WPARAM wParam, LPARAM l
         MessageBoxW(dialog, L"Select at least one print head.", L"Configuration", MB_OK | MB_ICONWARNING);
         return TRUE;
     }
+    S.cfg.paperWidthCm = paperWidth;
     S.cfg.heads = heads;
     S.cfg.rightMarginMm = margin;
     S.cfg.spacingMm = spacing;
@@ -3689,6 +3713,7 @@ INT_PTR CALLBACK ServerConfigProc(HWND dialog, UINT msg, WPARAM wParam, LPARAM l
             setStatus(L"Could not save the theme preference.", true);
         }
     }
+    save(L"WidthCm", paperWidth);
     save(L"RightMarginMm", margin);
     save(L"SpacingMm", spacing);
     save(L"ShiftMm", shift);
@@ -3724,7 +3749,7 @@ void requestMaintenance(MaintenanceAction action) {
 }
 
 std::filesystem::path printHistoryPath() {
-    return std::filesystem::path(S.cfg.ini).parent_path() / L"Ralvioli Plotter.history.txt";
+    return S.cfg.stateDirectory / L"Ralvioli Plotter.history.txt";
 }
 
 void appendPrintHistory(const std::wstring& title, const std::wstring& outcome, int pct) {
